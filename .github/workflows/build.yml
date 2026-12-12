@@ -1,0 +1,484 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Create project and build
+        run: |
+          mkdir -p app/src/main/assets
+          curl -sSfL -o app/src/main/assets/rus.traineddata https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/rus.traineddata
+          cat > README.md <<'EOF_FILE'
+          Сборка: открыть папку в Android Studio (Hedgehog+/JDK 17) -> Sync -> Build > Build APK(s).
+          Первый запуск: Запустить -> разрешить наложение -> включить службу доступа (Установленные службы > Помощник квадратов) -> Запустить -> разрешить захват экрана.
+          Если служба доступа недоступна (Android 13+ «Ограниченные настройки»): Настройки > Приложения > Помощник квадратов > ⋮ > Разрешить ограниченные настройки.
+
+          Сборка через GitHub: загрузить проект в репозиторий -> вкладка Actions -> Build APK -> Artifacts -> ColorHelper-apk.
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.colorhelper"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.colorhelper"; minSdk = 29; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+          dependencies { implementation("cz.adaptech.tesseract4android:tesseract4android:4.7.0") }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Помощник квадратов" android:icon="@android:drawable/ic_menu_view"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
+                  <service android:name=".ClickService" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/colorhelper
+          cat > app/src/main/java/com/colorhelper/Analyzer.kt <<'EOF_FILE'
+          package com.colorhelper
+          import android.content.Context
+          import android.graphics.*
+          import com.googlecode.tesseract.android.TessBaseAPI
+          import java.io.File
+
+          object Analyzer {
+              val COLORS = listOf("КРАСНЫЙ", "ЖЕЛТЫЙ", "ЗЕЛЕНЫЙ", "СИНИЙ", "ФИОЛЕТОВЫЙ")
+              val NAMES = listOf("красный", "жёлтый", "зелёный", "синий", "фиолетовый")
+              class Sq(val r: Rect, val color: Int, var word: Int = -1)
+
+              private var tess: TessBaseAPI? = null
+
+              fun init(ctx: Context) {
+                  if (tess != null) return
+                  val dir = File(ctx.filesDir, "tessdata").apply { mkdirs() }
+                  val f = File(dir, "rus.traineddata")
+                  if (!f.exists()) ctx.assets.open("rus.traineddata").use { i -> f.outputStream().use { i.copyTo(it) } }
+                  val t = TessBaseAPI()
+                  check(t.init(ctx.filesDir.absolutePath, "rus")) { "OCR init failed" }
+                  t.pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_LINE
+                  t.setVariable(TessBaseAPI.VAR_CHAR_WHITELIST, "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
+                  tess = t
+              }
+
+              private fun hueToColor(h: Float) = when {
+                  h < 20 || h >= 335 -> 0
+                  h < 75 -> 1
+                  h < 165 -> 2
+                  h < 260 -> 3
+                  else -> 4
+              }
+
+              /** Находит цветные (насыщенные) квадраты; серые и фон игнорируются. */
+              fun findSquares(bmp: Bitmap): List<Sq> {
+                  val k = 4
+                  val w = bmp.width / k; val h = bmp.height / k
+                  val small = Bitmap.createScaledBitmap(bmp, w, h, true)
+                  val px = IntArray(w * h); small.getPixels(px, 0, w, 0, 0, w, h); small.recycle()
+                  val hsv = FloatArray(3)
+                  val mask = BooleanArray(w * h); val hue = FloatArray(w * h)
+                  for (i in px.indices) {
+                      Color.colorToHSV(px[i], hsv)
+                      if (hsv[1] > 0.45f && hsv[2] > 0.35f) { mask[i] = true; hue[i] = hsv[0] }
+                  }
+                  val seen = BooleanArray(w * h); val q = IntArray(w * h); val res = ArrayList<Sq>()
+                  for (s in px.indices) {
+                      if (!mask[s] || seen[s]) continue
+                      var head = 0; var tail = 0; q[tail++] = s; seen[s] = true
+                      var x0 = w; var x1 = 0; var y0 = h; var y1 = 0
+                      while (head < tail) {
+                          val p = q[head++]; val x = p % w; val y = p / w
+                          if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y
+                          if (x > 0 && mask[p - 1] && !seen[p - 1]) { seen[p - 1] = true; q[tail++] = p - 1 }
+                          if (x < w - 1 && mask[p + 1] && !seen[p + 1]) { seen[p + 1] = true; q[tail++] = p + 1 }
+                          if (y > 0 && mask[p - w] && !seen[p - w]) { seen[p - w] = true; q[tail++] = p - w }
+                          if (y < h - 1 && mask[p + w] && !seen[p + w]) { seen[p + w] = true; q[tail++] = p + w }
+                      }
+                      val bw = x1 - x0 + 1; val bh = y1 - y0 + 1
+                      val ratio = bw.toFloat() / bh
+                      if (tail > 400 && bw > 20 && ratio in 0.7f..1.4f && tail > 0.6f * bw * bh) {
+                          val hs = FloatArray(tail) { val v = hue[q[it]]; if (v >= 335) v - 360 else v }
+                          hs.sort()
+                          var m = hs[tail / 2]; if (m < 0) m += 360
+                          res.add(Sq(Rect(x0 * k, y0 * k, (x1 + 1) * k, (y1 + 1) * k), hueToColor(m)))
+                      }
+                  }
+                  return res
+              }
+
+              /** Читает надпись: белые пиксели в центре квадрата -> чёрный текст на белом -> OCR. */
+              fun readWord(bmp: Bitmap, r: Rect): Int {
+                  val t = tess ?: return -1
+                  val x = r.left + (r.width() * 0.05f).toInt(); val w = (r.width() * 0.9f).toInt()
+                  val y = r.top + (r.height() * 0.3f).toInt(); val h = (r.height() * 0.4f).toInt()
+                  if (w <= 0 || h <= 0) return -1
+                  val crop = Bitmap.createBitmap(bmp, x, y, w, h)
+                  val src = IntArray(w * h); crop.getPixels(src, 0, w, 0, 0, w, h); crop.recycle()
+                  val hsv = FloatArray(3)
+                  val out = IntArray(w * h) {
+                      Color.colorToHSV(src[it], hsv)
+                      if (hsv[1] < 0.2f && hsv[2] > 0.9f) Color.BLACK else Color.WHITE
+                  }
+                  val img = Bitmap.createBitmap(w + 20, h + 20, Bitmap.Config.ARGB_8888)
+                  img.eraseColor(Color.WHITE); img.setPixels(out, 0, w, 10, 10, w, h)
+                  t.setImage(img)
+                  val text = (t.utf8Text ?: "").uppercase().replace('Ё', 'Е').filter { it in 'А'..'Я' }
+                  img.recycle()
+                  if (text.isEmpty()) return -1
+                  var best = -1; var bd = 99
+                  COLORS.forEachIndexed { i, c -> val d = lev(text, c); if (d < bd) { bd = d; best = i } }
+                  return if (bd <= 2) best else -1
+              }
+
+              private fun lev(a: String, b: String): Int {
+                  var prev = IntArray(b.length + 1) { it }
+                  for (i in 1..a.length) {
+                      val cur = IntArray(b.length + 1); cur[0] = i
+                      for (j in 1..b.length) cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+                      prev = cur
+                  }
+                  return prev[b.length]
+              }
+
+              /** mode 0: цвет квадрата == target; 1: надпись == target; 2: надпись совпадает с цветом квадрата. */
+              fun choose(bmp: Bitmap, mode: Int, target: Int): Pair<Sq?, String> {
+                  val sqs = findSquares(bmp)
+                  if (sqs.isEmpty()) return null to "квадраты не найдены"
+                  if (mode != 0) sqs.forEach { it.word = readWord(bmp, it.r) }
+                  val hit = when (mode) {
+                      0 -> sqs.firstOrNull { it.color == target }
+                      1 -> sqs.firstOrNull { it.word == target }
+                      else -> sqs.firstOrNull { it.word == it.color }
+                  }
+                  val desc = sqs.joinToString { "${NAMES[it.color]}/${if (it.word >= 0) NAMES[it.word] else "?"}" }
+                  return hit to (if (hit != null) "цвет «${NAMES[hit.color]}», надпись «${if (hit.word >= 0) NAMES[hit.word] else "—"}»" else "нет подходящего ($desc)")
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/colorhelper
+          cat > app/src/main/java/com/colorhelper/ClickService.kt <<'EOF_FILE'
+          package com.colorhelper
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.view.accessibility.AccessibilityEvent
+
+          class ClickService : AccessibilityService() {
+              companion object { @Volatile var instance: ClickService? = null }
+              override fun onServiceConnected() { instance = this }
+              override fun onUnbind(intent: android.content.Intent?): Boolean { instance = null; return super.onUnbind(intent) }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              fun tap(x: Int, y: Int, done: (Boolean) -> Unit) {
+                  val p = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+                  val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
+                  val ok = dispatchGesture(g, object : GestureResultCallback() {
+                      override fun onCompleted(d: GestureDescription?) = done(true)
+                      override fun onCancelled(d: GestureDescription?) = done(false)
+                  }, null)
+                  if (!ok) done(false)
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/colorhelper
+          cat > app/src/main/java/com/colorhelper/MainActivity.kt <<'EOF_FILE'
+          package com.colorhelper
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.*
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var lastTv: TextView
+              private lateinit var countTv: TextView
+              private val h = Handler(Looper.getMainLooper())
+              private val tick = object : Runnable {
+                  override fun run() {
+                      val a11y = ClickService.instance != null
+                      val ov = Settings.canDrawOverlays(this@MainActivity)
+                      val run = OverlayService.instance != null
+                      status.text = "Наложение: ${if (ov) "✓" else "✗"}   Доступ: ${if (a11y) "✓" else "✗"}   Работа: ${if (run) "✓" else "—"}"
+                      lastTv.text = "Последний ответ: ${OverlayService.last}"
+                      countTv.text = "Нажатий: ${OverlayService.count}"
+                      h.postDelayed(this, 500)
+                  }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun btn(t: String, c: Int, f: () -> Unit) = Button(this).apply {
+                  text = t; setTextColor(Color.WHITE); setBackgroundColor(c); setOnClickListener { f() }
+                  layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(8) }
+              }
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val p = getSharedPreferences("p", 0)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(24), dp(20), dp(20)) }
+                  root.addView(TextView(this).apply { text = "Помощник квадратов"; textSize = 24f; setTextColor(Color.BLACK); typeface = android.graphics.Typeface.DEFAULT_BOLD })
+                  status = TextView(this).apply { setPadding(0, dp(8), 0, dp(8)) }; root.addView(status)
+                  root.addView(btn("Запустить", 0xFF2E7D32.toInt()) { start() })
+                  root.addView(btn("Остановить", 0xFFC62828.toInt()) { stopService(Intent(this, OverlayService::class.java)) })
+                  root.addView(btn("Включить службу доступа", 0xFF455A64.toInt()) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+
+                  root.addView(TextView(this).apply { text = "Размер кнопки"; setPadding(0, dp(16), 0, 0) })
+                  root.addView(SeekBar(this).apply {
+                      max = 80; progress = p.getInt("size", 70) - 40
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(b: SeekBar?, v: Int, u: Boolean) { p.edit().putInt("size", v + 40).apply(); OverlayService.instance?.applySize() }
+                          override fun onStartTrackingTouch(b: SeekBar?) {}
+                          override fun onStopTrackingTouch(b: SeekBar?) {}
+                      })
+                  })
+
+                  root.addView(TextView(this).apply { text = "Режим"; setPadding(0, dp(16), 0, 0) })
+                  val target = Spinner(this)
+                  val modes = listOf("По цвету квадрата (выбранный цвет)", "По надписи (выбранное слово)", "По заданию: надпись = цвет квадрата")
+                  val rg = RadioGroup(this)
+                  modes.forEachIndexed { i, m -> rg.addView(RadioButton(this).apply { text = m; id = 100 + i }) }
+                  rg.check(100 + p.getInt("mode", 2))
+                  rg.setOnCheckedChangeListener { _, id -> p.edit().putInt("mode", id - 100).apply(); target.visibility = if (id == 102) View.GONE else View.VISIBLE }
+                  root.addView(rg)
+                  target.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Analyzer.NAMES)
+                  target.setSelection(p.getInt("target", 0))
+                  target.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(a: AdapterView<*>?, v: View?, pos: Int, id: Long) { p.edit().putInt("target", pos).apply() }
+                      override fun onNothingSelected(a: AdapterView<*>?) {}
+                  }
+                  target.visibility = if (p.getInt("mode", 2) == 2) View.GONE else View.VISIBLE
+                  root.addView(target)
+
+                  lastTv = TextView(this).apply { textSize = 16f; setTextColor(Color.BLACK); setPadding(0, dp(20), 0, 0) }
+                  countTv = TextView(this).apply { textSize = 20f; setTextColor(Color.BLACK); gravity = Gravity.START; setPadding(0, dp(8), 0, 0) }
+                  root.addView(lastTv); root.addView(countTv)
+                  setContentView(ScrollView(this).apply { addView(root) })
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+              }
+
+              override fun onResume() { super.onResume(); h.post(tick) }
+              override fun onPause() { super.onPause(); h.removeCallbacks(tick) }
+
+              private fun start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))); return
+                  }
+                  if (ClickService.instance == null) {
+                      Toast.makeText(this, "Сначала включите службу доступа", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); return
+                  }
+                  @Suppress("DEPRECATION")
+                  startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 7)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(rc: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(rc, res, data)
+                  if (rc == 7 && res == RESULT_OK && data != null) {
+                      startForegroundService(Intent(this, OverlayService::class.java).putExtra("code", res).putExtra("data", data))
+                      Toast.makeText(this, "Откройте игру и нажмите «НАЖАТЬ»", Toast.LENGTH_LONG).show()
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/colorhelper
+          cat > app/src/main/java/com/colorhelper/OverlayService.kt <<'EOF_FILE'
+          package com.colorhelper
+          import android.app.*
+          import android.content.*
+          import android.content.pm.ServiceInfo
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.DisplayMetrics
+          import android.view.*
+          import android.widget.TextView
+          import android.widget.Toast
+          import kotlin.concurrent.thread
+
+          class OverlayService : Service() {
+              companion object {
+                  @Volatile var instance: OverlayService? = null
+                  @Volatile var last = "—"
+                  @Volatile var count = 0
+              }
+              private lateinit var wm: WindowManager
+              private var btn: TextView? = null
+              private lateinit var lp: WindowManager.LayoutParams
+              private var proj: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var cache: Bitmap? = null
+              @Volatile private var busy = false
+              private val ui = Handler(Looper.getMainLooper())
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  instance = this
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("h", "Помощник", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "h").setContentTitle("Помощник работает")
+                      .setSmallIcon(android.R.drawable.ic_menu_view).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  val data = intent?.getParcelableExtra<Intent>("data")
+                  if (data == null) { stopSelf(); return START_NOT_STICKY }
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  proj = mpm.getMediaProjection(intent.getIntExtra("code", 0), data)
+                  proj!!.registerCallback(object : MediaProjection.Callback() { override fun onStop() { ui.post { stopSelf() } } }, ui)
+                  val dm = DisplayMetrics(); wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm)
+                  reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2)
+                  vd = proj!!.createVirtualDisplay("cap", dm.widthPixels, dm.heightPixels, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, null)
+                  thread { try { Analyzer.init(applicationContext) } catch (e: Exception) { toast("OCR: ${e.message}") } }
+                  showButton()
+                  return START_NOT_STICKY
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun showButton() {
+                  val size = dp(getSharedPreferences("p", 0).getInt("size", 70))
+                  val t = TextView(this).apply {
+                      text = "НАЖАТЬ"; setTextColor(Color.WHITE); textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xDD333333.toInt()) } // тёмно-серый: не детектируется как квадрат
+                  }
+                  lp = WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
+                  lp.gravity = Gravity.TOP or Gravity.START; lp.x = dp(8); lp.y = dp(200)
+                  var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
+                  t.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; moved = false }
+                          MotionEvent.ACTION_MOVE -> {
+                              if (Math.abs(e.rawX - sx) + Math.abs(e.rawY - sy) > dp(8)) moved = true
+                              if (moved) { lp.x = ox + (e.rawX - sx).toInt(); lp.y = oy + (e.rawY - sy).toInt(); wm.updateViewLayout(t, lp) }
+                          }
+                          MotionEvent.ACTION_UP -> if (!moved) onPress()
+                      }
+                      true
+                  }
+                  wm.addView(t, lp); btn = t
+              }
+
+              fun applySize() {
+                  val b = btn ?: return
+                  val s = dp(getSharedPreferences("p", 0).getInt("size", 70))
+                  lp.width = s; lp.height = s; wm.updateViewLayout(b, lp)
+              }
+
+              private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
+
+              private fun grab(): Bitmap? {
+                  val img = reader?.acquireLatestImage()
+                  if (img != null) {
+                      val pl = img.planes[0]
+                      val rw = pl.rowStride / pl.pixelStride
+                      val full = Bitmap.createBitmap(rw, img.height, Bitmap.Config.ARGB_8888)
+                      full.copyPixelsFromBuffer(pl.buffer); img.close()
+                      cache = Bitmap.createBitmap(full, 0, 0, img.width, img.height); full.recycle()
+                  }
+                  return cache
+              }
+
+              private fun onPress() {
+                  if (busy) return
+                  val svc = ClickService.instance
+                  if (svc == null) { toast("Включите службу доступа"); return }
+                  busy = true
+                  thread {
+                      try {
+                          val bmp = grab()
+                          if (bmp == null) { last = "нет кадра"; return@thread }
+                          val p = getSharedPreferences("p", 0)
+                          val (sq, desc) = Analyzer.choose(bmp, p.getInt("mode", 2), p.getInt("target", 0))
+                          last = desc
+                          if (sq != null) {
+                              svc.tap(sq.r.centerX(), sq.r.centerY()) { ok -> if (ok) count++ }
+                          }
+                      } catch (e: Exception) { last = "ошибка: ${e.message}" } finally { busy = false }
+                  }
+              }
+
+              override fun onDestroy() {
+                  instance = null
+                  btn?.let { wm.removeView(it) }
+                  vd?.release(); reader?.close(); proj?.stop()
+                  super.onDestroy()
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources><string name="a11y_desc">Выполняет нажатия на правильный квадрат в игре.</string></resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF_FILE'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/a11y_desc"/>
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF_FILE
+          mkdir -p gradle/wrapper
+          cat > gradle/wrapper/gradle-wrapper.properties <<'EOF_FILE'
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          EOF_FILE
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ColorHelper"
+          include(":app")
+          EOF_FILE
+          gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ColorHelper-apk
+          path: app/build/outputs/apk/debug/*.apk
